@@ -1,11 +1,26 @@
 #include <Arduino.h>
 #include <Adafruit_TinyUSB.h>
 #include <hardware/gpio.h>
+#include <hardware/uart.h>
+#include <hardware/watchdog.h>
+#include <pico/mutex.h>
 #include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static_assert(CFG_TUD_CDC >= 3, "CFG_TUD_CDC must be >= 3 in platformio.ini");
+
+// Shared mutex defined in Adafruit_TinyUSB_rp2040.cpp guarding tud_task() in USB_TASK_IRQ.
+// Holding this mutex around all tud_cdc_n_* calls prevents concurrent TinyUSB state
+// corruption between loop() and the RP2040 USB task soft-IRQ.
+extern mutex_t __usb_mutex;
+
+struct UsbLock {
+  UsbLock() { mutex_enter_blocking(&__usb_mutex); }
+  ~UsbLock() { mutex_exit(&__usb_mutex); }
+};
 
 // -----------------------------------------------------------------------------
 // Pin Assignments
@@ -18,9 +33,14 @@ static constexpr uint8_t UART1_RX_PIN = 5;  // GP5
 static constexpr uint8_t NUM_GPIOS = 8;
 static constexpr uint8_t GPIO_PINS[NUM_GPIOS] = {6, 7, 8, 9, 10, 11, 12, 13};
 
-static constexpr size_t UART_RX_FIFO_SIZE = 2048;
-static constexpr size_t BRIDGE_CHUNK_SIZE = 64;
-static constexpr size_t CLI_BUF_SIZE = 128;
+static constexpr size_t UART_RX_FIFO_SIZE = 4096;
+static constexpr size_t TX_RING_SIZE      = 2048;  // Power of two
+static constexpr size_t TX_RING_MASK      = TX_RING_SIZE - 1;
+static constexpr size_t BRIDGE_CHUNK_SIZE = 128;
+static constexpr size_t CLI_BUF_SIZE      = 128;
+static constexpr size_t CLI_TX_RING_SIZE  = 2048;  // Power of two
+static constexpr size_t CLI_TX_RING_MASK  = CLI_TX_RING_SIZE - 1;
+static constexpr uint32_t WATCHDOG_MS     = 3000;
 
 // -----------------------------------------------------------------------------
 // USB CDC Virtual COM Ports
@@ -32,12 +52,64 @@ static Adafruit_USBD_CDC USBSer1;
 static Adafruit_USBD_CDC USBSer2;
 
 // -----------------------------------------------------------------------------
+// Simple Byte Ring Buffer (Single-Core, Non-Blocking)
+// -----------------------------------------------------------------------------
+template <size_t N>
+struct ByteRing {
+  static_assert((N & (N - 1)) == 0, "ByteRing size must be a power of two");
+  uint8_t data[N];
+  size_t head = 0;
+  size_t tail = 0;
+
+  void clear() { head = tail = 0; }
+  size_t count() const { return head - tail; }
+  size_t freeSpace() const { return N - (head - tail); }
+  bool empty() const { return head == tail; }
+
+  size_t push(const uint8_t *src, size_t len) {
+    size_t avail = freeSpace();
+    if (len > avail) len = avail;
+    if (len == 0) return 0;
+    size_t h = head & (N - 1);
+    size_t first = N - h;
+    if (first > len) first = len;
+    memcpy(data + h, src, first);
+    if (len > first) {
+      memcpy(data, src + first, len - first);
+    }
+    head += len;
+    return len;
+  }
+
+  size_t peekChunk(const uint8_t *&ptrOut, size_t maxLen) const {
+    size_t avail = count();
+    if (avail == 0) {
+      ptrOut = nullptr;
+      return 0;
+    }
+    size_t t = tail & (N - 1);
+    size_t contiguous = N - t;
+    if (contiguous > avail) contiguous = avail;
+    if (contiguous > maxLen) contiguous = maxLen;
+    ptrOut = data + t;
+    return contiguous;
+  }
+
+  void consume(size_t n) {
+    size_t avail = count();
+    if (n > avail) n = avail;
+    tail += n;
+  }
+};
+
+// -----------------------------------------------------------------------------
 // UART Bridge State
 // -----------------------------------------------------------------------------
 struct UartBridge {
   const char *name;
-  Adafruit_USBD_CDC &usb;
+  uint8_t cdcItf;
   SerialUART &uart;
+  uart_inst_t *hw;
   uint8_t txPin;
   uint8_t rxPin;
 
@@ -45,13 +117,15 @@ struct UartBridge {
   uint8_t dataBits;
   uint8_t parity;
   uint8_t stopBits;
+  bool wasConnected;
   uint32_t rxBytes;  // UART -> USB
   uint32_t txBytes;  // USB -> UART
+  ByteRing<TX_RING_SIZE> txRing;
 };
 
 static UartBridge bridges[2] = {
-    {"UART0", USBSer1, Serial1, UART0_TX_PIN, UART0_RX_PIN, 0, 0, 0, 0, 0, 0},
-    {"UART1", USBSer2, Serial2, UART1_TX_PIN, UART1_RX_PIN, 0, 0, 0, 0, 0, 0},
+    {"UART0", 1, Serial1, uart0, UART0_TX_PIN, UART0_RX_PIN, 0, 0, 0, 0, false, 0, 0, {}},
+    {"UART1", 2, Serial2, uart1, UART1_TX_PIN, UART1_RX_PIN, 0, 0, 0, 0, false, 0, 0, {}},
 };
 
 // -----------------------------------------------------------------------------
@@ -110,6 +184,70 @@ static void serviceStatusLed() {
 }
 
 // -----------------------------------------------------------------------------
+// Non-Blocking CLI Output Buffer (CDC 0)
+// -----------------------------------------------------------------------------
+static ByteRing<CLI_TX_RING_SIZE> cliTxRing;
+
+static void cliWriteBytes(const uint8_t *data, size_t len) {
+  if (len == 0) return;
+  cliTxRing.push(data, len);
+}
+
+static void cliPrint(const char *s) {
+  if (!s) return;
+  cliWriteBytes(reinterpret_cast<const uint8_t *>(s), strlen(s));
+}
+
+static void cliPrintln(const char *s = "") {
+  cliPrint(s);
+  cliPrint("\r\n");
+}
+
+static void cliPrintf(const char *fmt, ...) {
+  char tmp[192];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+  va_end(ap);
+  if (n > 0) {
+    size_t len = static_cast<size_t>(n);
+    if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+    cliWriteBytes(reinterpret_cast<const uint8_t *>(tmp), len);
+  }
+}
+
+static void pumpCliTx() {
+  UsbLock lock;
+  if (!tud_cdc_n_connected(0)) {
+    if (!cliTxRing.empty()) {
+      cliTxRing.clear();
+    }
+    tud_cdc_n_write_clear(0);
+    return;
+  }
+
+  bool wroteAny = false;
+  while (!cliTxRing.empty()) {
+    uint32_t space = tud_cdc_n_write_available(0);
+    if (space == 0) break;
+
+    const uint8_t *ptr = nullptr;
+    size_t chunk = cliTxRing.peekChunk(ptr, space);
+    if (chunk == 0) break;
+
+    uint32_t written = tud_cdc_n_write(0, ptr, static_cast<uint32_t>(chunk));
+    if (written == 0) break;
+
+    cliTxRing.consume(written);
+    wroteAny = true;
+  }
+
+  if (wroteAny) {
+    tud_cdc_n_write_flush(0);
+  }
+}
+
+// -----------------------------------------------------------------------------
 // UART Bridge Helpers
 // -----------------------------------------------------------------------------
 static uint16_t encodeSerialConfig(uint8_t dataBits, uint8_t parity, uint8_t stopBits) {
@@ -122,14 +260,12 @@ static uint16_t encodeSerialConfig(uint8_t dataBits, uint8_t parity, uint8_t sto
     default: cfg |= SERIAL_DATA_8; break;
   }
 
-  // USB CDC parity: 0=None, 1=Odd, 2=Even
   switch (parity) {
     case 1: cfg |= SERIAL_PARITY_ODD; break;
     case 2: cfg |= SERIAL_PARITY_EVEN; break;
     default: cfg |= SERIAL_PARITY_NONE; break;
   }
 
-  // USB CDC stop bits: 0=1 bit, 1=1.5 bits (fallback 2), 2=2 bits
   switch (stopBits) {
     case 1:
     case 2: cfg |= SERIAL_STOP_BIT_2; break;
@@ -137,6 +273,18 @@ static uint16_t encodeSerialConfig(uint8_t dataBits, uint8_t parity, uint8_t sto
   }
 
   return cfg;
+}
+
+static uart_parity_t toSdkParity(uint8_t parity) {
+  switch (parity) {
+    case 1: return UART_PARITY_ODD;
+    case 2: return UART_PARITY_EVEN;
+    default: return UART_PARITY_NONE;
+  }
+}
+
+static uint toSdkStopBits(uint8_t stopBits) {
+  return (stopBits == 1 || stopBits == 2) ? 2u : 1u;
 }
 
 static char parityChar(uint8_t parity) {
@@ -164,85 +312,130 @@ static void initBridge(UartBridge &b) {
   b.dataBits = 8;
   b.parity = 0;
   b.stopBits = 0;
+  b.wasConnected = false;
+  b.txRing.clear();
   b.uart.begin(b.baud, encodeSerialConfig(b.dataBits, b.parity, b.stopBits));
 }
 
-static void syncBridgeLineCoding(UartBridge &b) {
-  const uint32_t hostBaud = b.usb.baud();
-  if (hostBaud == 0) {
+// Reconfigure UART baud/format in-place without tearing down IRQs or reallocating FIFOs
+static void applyBridgeLineCoding(UartBridge &b, const cdc_line_coding_t &coding) {
+  const uint32_t hostBaud = coding.bit_rate;
+  if (hostBaud < 300 || hostBaud > 3000000) {
     return;
   }
 
-  const uint8_t hostBits = b.usb.numbits();
-  const uint8_t hostParity = b.usb.paritytype();
-  const uint8_t hostStop = b.usb.stopbits();
+  const uint8_t normBits = (coding.data_bits >= 5 && coding.data_bits <= 8) ? coding.data_bits : 8;
+  const uint8_t normParity = (coding.parity <= 2) ? coding.parity : 0;
+  const uint8_t normStop = (coding.stop_bits <= 2) ? coding.stop_bits : 0;
 
-  const uint8_t normBits = (hostBits >= 5 && hostBits <= 8) ? hostBits : 8;
-  const uint8_t normParity = (hostParity <= 2) ? hostParity : 0;
-  const uint8_t normStop = (hostStop <= 2) ? hostStop : 0;
-
-  if (hostBaud != b.baud || normBits != b.dataBits ||
-      normParity != b.parity || normStop != b.stopBits) {
+  if (hostBaud != b.baud) {
     b.baud = hostBaud;
+    uart_set_baudrate(b.hw, b.baud);
+  }
+  if (normBits != b.dataBits || normParity != b.parity || normStop != b.stopBits) {
     b.dataBits = normBits;
     b.parity = normParity;
     b.stopBits = normStop;
-    b.uart.begin(b.baud, encodeSerialConfig(b.dataBits, b.parity, b.stopBits));
+    uart_set_format(b.hw, b.dataBits, toSdkStopBits(b.stopBits), toSdkParity(b.parity));
+  }
+}
+
+// Push buffered USB->UART bytes directly into the 32-byte PL011 TX FIFO without blocking
+static void drainTxRingToUart(UartBridge &b) {
+  size_t pushed = 0;
+  while (!b.txRing.empty() && uart_is_writable(b.hw) && pushed < 64) {
+    const uint8_t *ptr = nullptr;
+    size_t chunk = b.txRing.peekChunk(ptr, 32);
+    size_t sent = 0;
+    while (sent < chunk && uart_is_writable(b.hw)) {
+      uart_get_hw(b.hw)->dr = ptr[sent++];
+    }
+    if (sent == 0) break;
+    b.txRing.consume(sent);
+    b.txBytes += sent;
+    pushed += sent;
+  }
+  if (pushed > 0) {
+    triggerActivityLed();
   }
 }
 
 static void serviceBridge(UartBridge &b) {
-  syncBridgeLineCoding(b);
-
   uint8_t buf[BRIDGE_CHUNK_SIZE];
+  bool connected = false;
+  cdc_line_coding_t coding = {};
 
-  // USB -> UART (non-blocking)
-  int usbAvail = b.usb.available();
-  if (usbAvail > 0) {
-    int uartSpace = b.uart.availableForWrite();
-    if (uartSpace > 0) {
-      size_t toRead = static_cast<size_t>(usbAvail);
-      if (toRead > static_cast<size_t>(uartSpace)) {
-        toRead = static_cast<size_t>(uartSpace);
-      }
-      if (toRead > sizeof(buf)) {
-        toRead = sizeof(buf);
-      }
-      size_t n = b.usb.read(buf, toRead);
-      if (n > 0) {
-        b.uart.write(buf, n);
-        b.txBytes += n;
-        triggerActivityLed();
+  // 1. Snapshot CDC line state/coding and pull USB RX bytes into txRing under UsbLock
+  {
+    UsbLock lock;
+    connected = tud_cdc_n_connected(b.cdcItf);
+    tud_cdc_n_get_line_coding(b.cdcItf, &coding);
+
+    // On disconnect, drop any stale USB TX bytes so next open starts clean
+    if (!connected && b.wasConnected) {
+      tud_cdc_n_write_clear(b.cdcItf);
+    }
+
+    uint32_t usbAvail = tud_cdc_n_available(b.cdcItf);
+    if (usbAvail > 0) {
+      size_t space = b.txRing.freeSpace();
+      if (space > 0) {
+        size_t toRead = usbAvail;
+        if (toRead > space) toRead = space;
+        if (toRead > sizeof(buf)) toRead = sizeof(buf);
+        uint32_t got = tud_cdc_n_read(b.cdcItf, buf, static_cast<uint32_t>(toRead));
+        if (got > 0) {
+          b.txRing.push(buf, got);
+        }
       }
     }
   }
 
-  // UART -> USB (non-blocking)
+  b.wasConnected = connected;
+  applyBridgeLineCoding(b, coding);
+
+  // 2. Drain USB->UART ring into hardware PL011 TX FIFO (non-blocking)
+  drainTxRingToUart(b);
+
+  // 3. UART -> USB (bounded, strictly non-blocking)
   int uartAvail = b.uart.available();
   if (uartAvail > 0) {
-    if (b.usb.dtr()) {
-      int usbSpace = b.usb.availableForWrite();
+    if (connected) {
+      uint32_t usbSpace = 0;
+      {
+        UsbLock lock;
+        usbSpace = tud_cdc_n_write_available(b.cdcItf);
+      }
       if (usbSpace > 0) {
         size_t toCopy = static_cast<size_t>(uartAvail);
-        if (toCopy > static_cast<size_t>(usbSpace)) {
-          toCopy = static_cast<size_t>(usbSpace);
-        }
-        if (toCopy > sizeof(buf)) {
-          toCopy = sizeof(buf);
-        }
+        if (toCopy > usbSpace) toCopy = usbSpace;
+        if (toCopy > sizeof(buf)) toCopy = sizeof(buf);
+
         for (size_t i = 0; i < toCopy; ++i) {
           buf[i] = static_cast<uint8_t>(b.uart.read());
         }
-        size_t written = b.usb.write(buf, toCopy);
+
+        uint32_t written = 0;
+        {
+          UsbLock lock;
+          if (tud_cdc_n_connected(b.cdcItf)) {
+            written = tud_cdc_n_write(b.cdcItf, buf, static_cast<uint32_t>(toCopy));
+            if (written > 0) {
+              tud_cdc_n_write_flush(b.cdcItf);
+            }
+          }
+        }
         if (written > 0) {
-          b.usb.flush();
           b.rxBytes += written;
           triggerActivityLed();
         }
       }
     } else {
-      // Drop stale RX bytes while no terminal is connected
-      while (b.uart.available() > 0) {
+      // Bounded drain of stale RX bytes while no terminal is connected so a noisy
+      // target UART can never starve the other VCOM ports or USB stack.
+      size_t toDrop = static_cast<size_t>(uartAvail);
+      if (toDrop > 256) toDrop = 256;
+      for (size_t i = 0; i < toDrop; ++i) {
         (void)b.uart.read();
       }
     }
@@ -278,7 +471,6 @@ static void applyGpioMode(uint8_t ch, GpioMode mode) {
       pinMode(g.pin, INPUT_PULLDOWN);
       break;
     case GpioMode::Output:
-      // Pre-load output latch before enabling output driver to avoid glitches
       gpio_put(g.pin, g.outputLevel);
       pinMode(g.pin, OUTPUT);
       break;
@@ -347,18 +539,13 @@ static bool strEqualsIgnoreCase(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
-// Accepts channel index "0".."7" or pin name "gp6".."gp13"
 static bool parseChannel(const char *tok, uint8_t &chOut) {
-  if (!tok || !*tok) {
-    return false;
-  }
+  if (!tok || !*tok) return false;
 
   if ((tok[0] == 'g' || tok[0] == 'G') && (tok[1] == 'p' || tok[1] == 'P')) {
     char *end = nullptr;
     long pin = strtol(tok + 2, &end, 10);
-    if (end == tok + 2 || *end != '\0') {
-      return false;
-    }
+    if (end == tok + 2 || *end != '\0') return false;
     for (uint8_t i = 0; i < NUM_GPIOS; ++i) {
       if (GPIO_PINS[i] == pin) {
         chOut = i;
@@ -370,9 +557,7 @@ static bool parseChannel(const char *tok, uint8_t &chOut) {
 
   char *end = nullptr;
   long idx = strtol(tok, &end, 10);
-  if (end == tok || *end != '\0' || idx < 0 || idx >= NUM_GPIOS) {
-    return false;
-  }
+  if (end == tok || *end != '\0' || idx < 0 || idx >= NUM_GPIOS) return false;
   chOut = static_cast<uint8_t>(idx);
   return true;
 }
@@ -415,86 +600,80 @@ static bool parseMode(const char *tok, GpioMode &modeOut) {
 }
 
 static bool parseMask(const char *tok, uint8_t &maskOut) {
-  if (!tok || !*tok) {
-    return false;
-  }
+  if (!tok || !*tok) return false;
   char *end = nullptr;
   unsigned long val = 0;
   if (tok[0] == '0' && (tok[1] == 'b' || tok[1] == 'B')) {
     val = strtoul(tok + 2, &end, 2);
-    if (end == tok + 2 || *end != '\0' || val > 0xFF) {
-      return false;
-    }
+    if (end == tok + 2 || *end != '\0' || val > 0xFF) return false;
   } else {
     val = strtoul(tok, &end, 0);
-    if (end == tok || *end != '\0' || val > 0xFF) {
-      return false;
-    }
+    if (end == tok || *end != '\0' || val > 0xFF) return false;
   }
   maskOut = static_cast<uint8_t>(val);
   return true;
 }
 
 static void printPrompt() {
-  Serial.print("> ");
-  Serial.flush();
+  cliPrint("> ");
 }
 
 static void printHelp() {
-  Serial.println("\r\nPi Pico Multi-VCOM Debugger");
-  Serial.println("  VCOM 0 (this port): GPIO CLI");
-  Serial.println("  VCOM 1: UART0 Bridge (GP0=TX, GP1=RX)");
-  Serial.println("  VCOM 2: UART1 Bridge (GP4=TX, GP5=RX)");
-  Serial.println("  GPIOs:  ch 0..7 -> GP6..GP13 (accepts 0..7 or gp6..gp13)");
-  Serial.println();
-  Serial.println("Commands:");
-  Serial.println("  help                          Show this help");
-  Serial.println("  status                        Show GPIO and UART bridge status");
-  Serial.println("  mode <ch|all> <mode>          mode: in | pullup | pulldown | out");
-  Serial.println("  set  <ch|all> <0|1|low|high>  Drive pin(s) LOW/HIGH (sets mode=out)");
-  Serial.println("  get  [ch]                     Read channel level (or all + bitmask)");
-  Serial.println("  toggle <ch|all>               Invert output level (sets mode=out)");
-  Serial.println("  pulse <ch> <ms> [high|low]    Non-blocking pulse (1..60000 ms)");
-  Serial.println("  mask <val>                    Set all 8 outputs (e.g. 0x55, 0b10101010)");
-  Serial.println("  reset                         Return all 8 GPIOs to safe INPUT (high-Z)");
-  Serial.println("  echo <on|off>                 Toggle terminal local echo");
-  Serial.println("  bootsel                       Reboot into USB UF2 bootloader");
+  cliPrintln("\r\nPi Pico Multi-VCOM Debugger");
+  cliPrintln("  VCOM 0 (this port): GPIO CLI");
+  cliPrintln("  VCOM 1: UART0 Bridge (GP0=TX, GP1=RX)");
+  cliPrintln("  VCOM 2: UART1 Bridge (GP4=TX, GP5=RX)");
+  cliPrintln("  GPIOs:  ch 0..7 -> GP6..GP13 (accepts 0..7 or gp6..gp13)");
+  cliPrintln();
+  cliPrintln("Commands:");
+  cliPrintln("  help                          Show this help");
+  cliPrintln("  status                        Show GPIO and UART bridge status");
+  cliPrintln("  mode <ch|all> <mode>          mode: in | pullup | pulldown | out");
+  cliPrintln("  set  <ch|all> <0|1|low|high>  Drive pin(s) LOW/HIGH (sets mode=out)");
+  cliPrintln("  get  [ch]                     Read channel level (or all + bitmask)");
+  cliPrintln("  toggle <ch|all>               Invert output level (sets mode=out)");
+  cliPrintln("  pulse <ch> <ms> [high|low]    Non-blocking pulse (1..60000 ms)");
+  cliPrintln("  mask <val>                    Set all 8 outputs (e.g. 0x55, 0b10101010)");
+  cliPrintln("  reset                         Return all 8 GPIOs to safe INPUT (high-Z)");
+  cliPrintln("  echo <on|off>                 Toggle terminal local echo");
+  cliPrintln("  bootsel                       Reboot into USB UF2 bootloader");
 }
 
 static void printStatus() {
-  Serial.println("GPIOs:");
+  cliPrintln("GPIOs:");
   uint8_t mask = 0;
   for (uint8_t i = 0; i < NUM_GPIOS; ++i) {
     bool lvl = readGpioLevel(i);
     if (lvl) {
       mask |= static_cast<uint8_t>(1u << i);
     }
-    Serial.printf("  ch%u (GP%-2u): mode=%-7s level=%u%s\r\n",
-                  i,
-                  gpios[i].pin,
-                  gpioModeStr(gpios[i].mode),
-                  lvl ? 1u : 0u,
-                  gpios[i].pulseActive ? " [PULSING]" : "");
+    cliPrintf("  ch%u (GP%-2u): mode=%-7s level=%u%s\r\n",
+              i,
+              gpios[i].pin,
+              gpioModeStr(gpios[i].mode),
+              lvl ? 1u : 0u,
+              gpios[i].pulseActive ? " [PULSING]" : "");
   }
-  Serial.printf("  mask: 0x%02X (0b", mask);
-  for (int b = NUM_GPIOS - 1; b >= 0; --b) {
-    Serial.print((mask & (1u << b)) ? '1' : '0');
+  char bits[9];
+  for (int b = 0; b < NUM_GPIOS; ++b) {
+    bits[b] = (mask & (1u << (NUM_GPIOS - 1 - b))) ? '1' : '0';
   }
-  Serial.println(")");
+  bits[8] = '\0';
+  cliPrintf("  mask: 0x%02X (0b%s)\r\n", mask, bits);
 
-  Serial.println("UART Bridges:");
+  cliPrintln("UART Bridges:");
   for (const UartBridge &b : bridges) {
-    Serial.printf("  %s (TX=GP%u, RX=GP%u): %lu %u%c%s | host=%s | tx=%luB rx=%luB\r\n",
-                  b.name,
-                  b.txPin,
-                  b.rxPin,
-                  static_cast<unsigned long>(b.baud),
-                  b.dataBits,
-                  parityChar(b.parity),
-                  stopBitsStr(b.stopBits),
-                  b.usb.dtr() ? "connected" : "disconnected",
-                  static_cast<unsigned long>(b.txBytes),
-                  static_cast<unsigned long>(b.rxBytes));
+    cliPrintf("  %s (TX=GP%u, RX=GP%u): %lu %u%c%s | host=%s | tx=%luB rx=%luB\r\n",
+              b.name,
+              b.txPin,
+              b.rxPin,
+              static_cast<unsigned long>(b.baud),
+              b.dataBits,
+              parityChar(b.parity),
+              stopBitsStr(b.stopBits),
+              b.wasConnected ? "connected" : "disconnected",
+              static_cast<unsigned long>(b.txBytes),
+              static_cast<unsigned long>(b.rxBytes));
   }
 }
 
@@ -504,24 +683,14 @@ static void executeCliCommand(char *line) {
 
   char *p = line;
   while (*p && argc < 6) {
-    while (*p && isspace(static_cast<unsigned char>(*p))) {
-      ++p;
-    }
-    if (!*p) {
-      break;
-    }
+    while (*p && isspace(static_cast<unsigned char>(*p))) ++p;
+    if (!*p) break;
     argv[argc++] = p;
-    while (*p && !isspace(static_cast<unsigned char>(*p))) {
-      ++p;
-    }
-    if (*p) {
-      *p++ = '\0';
-    }
+    while (*p && !isspace(static_cast<unsigned char>(*p))) ++p;
+    if (*p) *p++ = '\0';
   }
 
-  if (argc == 0) {
-    return;
-  }
+  if (argc == 0) return;
 
   const char *cmd = argv[0];
 
@@ -537,55 +706,51 @@ static void executeCliCommand(char *line) {
 
   if (strEqualsIgnoreCase(cmd, "mode")) {
     if (argc != 3) {
-      Serial.println("ERR: usage: mode <ch|all> <in|pullup|pulldown|out>");
+      cliPrintln("ERR: usage: mode <ch|all> <in|pullup|pulldown|out>");
       return;
     }
     GpioMode mode;
     if (!parseMode(argv[2], mode)) {
-      Serial.println("ERR: invalid mode (use in, pullup, pulldown, out)");
+      cliPrintln("ERR: invalid mode (use in, pullup, pulldown, out)");
       return;
     }
     if (strEqualsIgnoreCase(argv[1], "all")) {
-      for (uint8_t i = 0; i < NUM_GPIOS; ++i) {
-        applyGpioMode(i, mode);
-      }
-      Serial.printf("OK: all GPIOs -> %s\r\n", gpioModeStr(mode));
+      for (uint8_t i = 0; i < NUM_GPIOS; ++i) applyGpioMode(i, mode);
+      cliPrintf("OK: all GPIOs -> %s\r\n", gpioModeStr(mode));
       return;
     }
     uint8_t ch = 0;
     if (!parseChannel(argv[1], ch)) {
-      Serial.println("ERR: invalid channel (use 0..7 or gp6..gp13)");
+      cliPrintln("ERR: invalid channel (use 0..7 or gp6..gp13)");
       return;
     }
     applyGpioMode(ch, mode);
-    Serial.printf("OK: ch%u (GP%u) -> %s\r\n", ch, gpios[ch].pin, gpioModeStr(mode));
+    cliPrintf("OK: ch%u (GP%u) -> %s\r\n", ch, gpios[ch].pin, gpioModeStr(mode));
     return;
   }
 
   if (strEqualsIgnoreCase(cmd, "set")) {
     if (argc != 3) {
-      Serial.println("ERR: usage: set <ch|all> <0|1|low|high>");
+      cliPrintln("ERR: usage: set <ch|all> <0|1|low|high>");
       return;
     }
     bool level = false;
     if (!parseLevel(argv[2], level)) {
-      Serial.println("ERR: invalid level (use 0, 1, low, high)");
+      cliPrintln("ERR: invalid level (use 0, 1, low, high)");
       return;
     }
     if (strEqualsIgnoreCase(argv[1], "all")) {
-      for (uint8_t i = 0; i < NUM_GPIOS; ++i) {
-        setGpioLevel(i, level);
-      }
-      Serial.printf("OK: all GPIOs = %u\r\n", level ? 1u : 0u);
+      for (uint8_t i = 0; i < NUM_GPIOS; ++i) setGpioLevel(i, level);
+      cliPrintf("OK: all GPIOs = %u\r\n", level ? 1u : 0u);
       return;
     }
     uint8_t ch = 0;
     if (!parseChannel(argv[1], ch)) {
-      Serial.println("ERR: invalid channel (use 0..7 or gp6..gp13)");
+      cliPrintln("ERR: invalid channel (use 0..7 or gp6..gp13)");
       return;
     }
     setGpioLevel(ch, level);
-    Serial.printf("OK: ch%u (GP%u) = %u\r\n", ch, gpios[ch].pin, level ? 1u : 0u);
+    cliPrintf("OK: ch%u (GP%u) = %u\r\n", ch, gpios[ch].pin, level ? 1u : 0u);
     return;
   }
 
@@ -594,32 +759,30 @@ static void executeCliCommand(char *line) {
       uint8_t mask = 0;
       for (uint8_t i = 0; i < NUM_GPIOS; ++i) {
         bool lvl = readGpioLevel(i);
-        if (lvl) {
-          mask |= static_cast<uint8_t>(1u << i);
-        }
-        Serial.printf("ch%u(GP%u)=%u ", i, gpios[i].pin, lvl ? 1u : 0u);
+        if (lvl) mask |= static_cast<uint8_t>(1u << i);
+        cliPrintf("ch%u(GP%u)=%u ", i, gpios[i].pin, lvl ? 1u : 0u);
       }
-      Serial.printf("| mask=0x%02X\r\n", mask);
+      cliPrintf("| mask=0x%02X\r\n", mask);
       return;
     }
     if (argc == 2) {
       uint8_t ch = 0;
       if (!parseChannel(argv[1], ch)) {
-        Serial.println("ERR: invalid channel (use 0..7 or gp6..gp13)");
+        cliPrintln("ERR: invalid channel (use 0..7 or gp6..gp13)");
         return;
       }
       bool lvl = readGpioLevel(ch);
-      Serial.printf("ch%u (GP%u) = %u (%s)\r\n",
-                    ch, gpios[ch].pin, lvl ? 1u : 0u, gpioModeStr(gpios[ch].mode));
+      cliPrintf("ch%u (GP%u) = %u (%s)\r\n",
+                ch, gpios[ch].pin, lvl ? 1u : 0u, gpioModeStr(gpios[ch].mode));
       return;
     }
-    Serial.println("ERR: usage: get [ch]");
+    cliPrintln("ERR: usage: get [ch]");
     return;
   }
 
   if (strEqualsIgnoreCase(cmd, "toggle")) {
     if (argc != 2) {
-      Serial.println("ERR: usage: toggle <ch|all>");
+      cliPrintln("ERR: usage: toggle <ch|all>");
       return;
     }
     if (strEqualsIgnoreCase(argv[1], "all")) {
@@ -627,34 +790,34 @@ static void executeCliCommand(char *line) {
         bool next = (gpios[i].mode == GpioMode::Output) ? !gpios[i].outputLevel : !readGpioLevel(i);
         setGpioLevel(i, next);
       }
-      Serial.println("OK: toggled all GPIOs");
+      cliPrintln("OK: toggled all GPIOs");
       return;
     }
     uint8_t ch = 0;
     if (!parseChannel(argv[1], ch)) {
-      Serial.println("ERR: invalid channel (use 0..7 or gp6..gp13)");
+      cliPrintln("ERR: invalid channel (use 0..7 or gp6..gp13)");
       return;
     }
     bool next = (gpios[ch].mode == GpioMode::Output) ? !gpios[ch].outputLevel : !readGpioLevel(ch);
     setGpioLevel(ch, next);
-    Serial.printf("OK: ch%u (GP%u) = %u\r\n", ch, gpios[ch].pin, next ? 1u : 0u);
+    cliPrintf("OK: ch%u (GP%u) = %u\r\n", ch, gpios[ch].pin, next ? 1u : 0u);
     return;
   }
 
   if (strEqualsIgnoreCase(cmd, "pulse")) {
     if (argc < 3 || argc > 4) {
-      Serial.println("ERR: usage: pulse <ch> <ms> [high|low]");
+      cliPrintln("ERR: usage: pulse <ch> <ms> [high|low]");
       return;
     }
     uint8_t ch = 0;
     if (!parseChannel(argv[1], ch)) {
-      Serial.println("ERR: invalid channel (use 0..7 or gp6..gp13)");
+      cliPrintln("ERR: invalid channel (use 0..7 or gp6..gp13)");
       return;
     }
     char *end = nullptr;
     unsigned long ms = strtoul(argv[2], &end, 10);
     if (end == argv[2] || *end != '\0' || ms == 0 || ms > 60000) {
-      Serial.println("ERR: duration must be 1..60000 ms");
+      cliPrintln("ERR: duration must be 1..60000 ms");
       return;
     }
 
@@ -662,7 +825,7 @@ static void executeCliCommand(char *line) {
     bool returnLevel = false;
     if (argc == 4) {
       if (!parseLevel(argv[3], activeLevel)) {
-        Serial.println("ERR: invalid polarity (use high/low or 1/0)");
+        cliPrintln("ERR: invalid polarity (use high/low or 1/0)");
         return;
       }
       returnLevel = !activeLevel;
@@ -676,96 +839,116 @@ static void executeCliCommand(char *line) {
     gpios[ch].pulseReturnLevel = returnLevel;
     gpios[ch].pulseEndMs = millis() + static_cast<uint32_t>(ms);
 
-    Serial.printf("OK: pulsing ch%u (GP%u) %s for %lu ms\r\n",
-                  ch, gpios[ch].pin, activeLevel ? "HIGH" : "LOW", ms);
+    cliPrintf("OK: pulsing ch%u (GP%u) %s for %lu ms\r\n",
+              ch, gpios[ch].pin, activeLevel ? "HIGH" : "LOW", ms);
     return;
   }
 
   if (strEqualsIgnoreCase(cmd, "mask")) {
     if (argc != 2) {
-      Serial.println("ERR: usage: mask <0x00..0xFF | 0b00000000..0b11111111>");
+      cliPrintln("ERR: usage: mask <0x00..0xFF | 0b00000000..0b11111111>");
       return;
     }
     uint8_t mask = 0;
     if (!parseMask(argv[1], mask)) {
-      Serial.println("ERR: invalid 8-bit mask");
+      cliPrintln("ERR: invalid 8-bit mask");
       return;
     }
     for (uint8_t i = 0; i < NUM_GPIOS; ++i) {
       setGpioLevel(i, (mask & (1u << i)) != 0);
     }
-    Serial.printf("OK: mask = 0x%02X\r\n", mask);
+    cliPrintf("OK: mask = 0x%02X\r\n", mask);
     return;
   }
 
   if (strEqualsIgnoreCase(cmd, "reset")) {
-    for (uint8_t i = 0; i < NUM_GPIOS; ++i) {
-      applyGpioMode(i, GpioMode::Input);
-    }
-    Serial.println("OK: all GPIOs reset to INPUT (high-Z)");
+    for (uint8_t i = 0; i < NUM_GPIOS; ++i) applyGpioMode(i, GpioMode::Input);
+    cliPrintln("OK: all GPIOs reset to INPUT (high-Z)");
     return;
   }
 
   if (strEqualsIgnoreCase(cmd, "echo")) {
     if (argc != 2) {
-      Serial.printf("echo is %s\r\n", cliEcho ? "on" : "off");
+      cliPrintf("echo is %s\r\n", cliEcho ? "on" : "off");
       return;
     }
     if (strEqualsIgnoreCase(argv[1], "on") || strcmp(argv[1], "1") == 0) {
       cliEcho = true;
-      Serial.println("OK: echo on");
+      cliPrintln("OK: echo on");
     } else if (strEqualsIgnoreCase(argv[1], "off") || strcmp(argv[1], "0") == 0) {
       cliEcho = false;
-      Serial.println("OK: echo off");
+      cliPrintln("OK: echo off");
     } else {
-      Serial.println("ERR: usage: echo <on|off>");
+      cliPrintln("ERR: usage: echo <on|off>");
     }
     return;
   }
 
   if (strEqualsIgnoreCase(cmd, "bootsel")) {
-    Serial.println("Rebooting into USB UF2 bootloader...");
-    Serial.flush();
-    delay(50);
+    cliPrintln("Rebooting into USB UF2 bootloader...");
+    pumpCliTx();
+    for (int i = 0; i < 10; ++i) {
+      {
+        UsbLock lock;
+        tud_task();
+      }
+      delay(5);
+    }
     rp2040.rebootToBootloader();
     return;
   }
 
-  Serial.printf("ERR: unknown command '%s' (type 'help')\r\n", cmd);
+  cliPrintf("ERR: unknown command '%s' (type 'help')\r\n", cmd);
 }
 
 static void serviceCli() {
-  const bool connected = Serial.dtr() != 0;
+  bool connected = false;
+  uint8_t rxTmp[64];
+  uint32_t rxCount = 0;
+
+  {
+    UsbLock lock;
+    connected = tud_cdc_n_connected(0);
+    if (connected) {
+      uint32_t avail = tud_cdc_n_available(0);
+      if (avail > 0) {
+        if (avail > sizeof(rxTmp)) avail = sizeof(rxTmp);
+        rxCount = tud_cdc_n_read(0, rxTmp, avail);
+      }
+    } else {
+      if (tud_cdc_n_available(0) > 0) {
+        tud_cdc_n_read_flush(0);
+      }
+    }
+  }
+
   if (connected && !cliWasConnected) {
     cliWasConnected = true;
     cliLen = 0;
     cliLastWasCR = false;
+    cliTxRing.clear();
     cliBannerPending = true;
     cliBannerAtMs = millis() + 50;
   } else if (!connected) {
     cliWasConnected = false;
     cliBannerPending = false;
+    cliTxRing.clear();
+    return;
   }
 
   if (cliBannerPending && static_cast<int32_t>(millis() - cliBannerAtMs) >= 0) {
     cliBannerPending = false;
-    printHelp();
+    cliPrintln("Pi Pico Multi-VCOM Debugger (type 'help')");
     printPrompt();
   }
 
-  while (Serial.available() > 0) {
-    int raw = Serial.read();
-    if (raw < 0) {
-      break;
-    }
-    char c = static_cast<char>(raw);
+  for (uint32_t i = 0; i < rxCount; ++i) {
+    char c = static_cast<char>(rxTmp[i]);
     triggerActivityLed();
 
     if (c == '\r') {
       cliLastWasCR = true;
-      if (cliEcho) {
-        Serial.print("\r\n");
-      }
+      if (cliEcho) cliPrint("\r\n");
       cliBuf[cliLen] = '\0';
       executeCliCommand(cliBuf);
       cliLen = 0;
@@ -778,9 +961,7 @@ static void serviceCli() {
         cliLastWasCR = false;
         continue;
       }
-      if (cliEcho) {
-        Serial.print("\r\n");
-      }
+      if (cliEcho) cliPrint("\r\n");
       cliBuf[cliLen] = '\0';
       executeCliCommand(cliBuf);
       cliLen = 0;
@@ -793,19 +974,14 @@ static void serviceCli() {
     if (c == '\b' || c == 0x7F) {
       if (cliLen > 0) {
         --cliLen;
-        if (cliEcho) {
-          Serial.print("\b \b");
-          Serial.flush();
-        }
+        if (cliEcho) cliPrint("\b \b");
       }
       continue;
     }
 
-    if (c == 0x03) {  // Ctrl+C cancels current input line
+    if (c == 0x03) {
       cliLen = 0;
-      if (cliEcho) {
-        Serial.print("^C\r\n");
-      }
+      if (cliEcho) cliPrint("^C\r\n");
       printPrompt();
       continue;
     }
@@ -813,11 +989,12 @@ static void serviceCli() {
     if (isprint(static_cast<unsigned char>(c)) && cliLen < (CLI_BUF_SIZE - 1)) {
       cliBuf[cliLen++] = c;
       if (cliEcho) {
-        Serial.write(static_cast<uint8_t>(c));
-        Serial.flush();
+        cliWriteBytes(reinterpret_cast<const uint8_t *>(&c), 1);
       }
     }
   }
+
+  pumpCliTx();
 }
 
 // -----------------------------------------------------------------------------
@@ -846,15 +1023,26 @@ void setup() {
   initBridge(bridges[0]);
   initBridge(bridges[1]);
 
+  // Enable RP2040 hardware watchdog so any unforeseen USB/driver stall self-recovers
+  watchdog_enable(WATCHDOG_MS, true);
+
 #ifdef LED_BUILTIN
   digitalWrite(LED_BUILTIN, LOW);
 #endif
 }
 
 void loop() {
+  watchdog_update();
   serviceBridge(bridges[0]);
   serviceBridge(bridges[1]);
   serviceCli();
   serviceGpioPulses();
   serviceStatusLed();
+
+  // Pump TinyUSB under __usb_mutex so any packet skipped by USB_TASK_IRQ while
+  // loop() held the mutex is serviced immediately.
+  {
+    UsbLock lock;
+    tud_task();
+  }
 }
